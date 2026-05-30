@@ -1,0 +1,1214 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>ともしびの勇者 ── EMBERBLADE</title>
+<style>
+  :root { --bg:#05050a; }
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:100%; height:100%; background:
+      radial-gradient(circle at 50% 35%, #14102a 0%, #08060f 55%, #030208 100%);
+      overflow:hidden; font-family:"Hiragino Maru Gothic ProN","Hiragino Sans",sans-serif; }
+  #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; }
+  #game {
+      image-rendering:pixelated; image-rendering:crisp-edges;
+      background:#05050a;
+      box-shadow:0 0 0 2px #2a2140, 0 0 60px 8px rgba(232,161,60,0.10), 0 24px 80px rgba(0,0,0,0.8);
+      border-radius:6px;
+      max-width:100vw; max-height:100vh;
+  }
+  #hint { position:fixed; bottom:8px; left:0; right:0; text-align:center;
+      color:#5a5070; font-size:11px; letter-spacing:1px; pointer-events:none; user-select:none; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="896" height="536"></canvas></div>
+<div id="hint">移動 WASD/矢印 ・ 斬る J/Z(長押しで溜め斬り) ・ 回避 K/X ・ 調べる E ・ 決定 Space/Enter ・ 音 M ・ ポーズ Esc</div>
+<script>
+"use strict";
+//=============================================================
+//  ともしびの勇者 ── EMBERBLADE   (single-file / canvas2d / webaudio)
+//=============================================================
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const TILE=32, MAP_W=28, MAP_H=15;
+const HUD_H=56, PLAY_W=MAP_W*TILE, PLAY_H=MAP_H*TILE; // 896 x 480
+const W=cv.width, H=cv.height; // 896 x 536
+
+// fit canvas to viewport while keeping aspect
+function resize(){
+  const s=Math.min(window.innerWidth/W, window.innerHeight/H);
+  cv.style.width=(W*s)+'px'; cv.style.height=(H*s)+'px';
+}
+window.addEventListener('resize',resize); resize();
+
+// offscreen light canvas
+const lc=document.createElement('canvas'); lc.width=W; lc.height=H;
+const lctx=lc.getContext('2d');
+
+//------------------------------------------------- helpers
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const rand=(a,b)=>a+Math.random()*(b-a);
+const randi=(a,b)=>Math.floor(rand(a,b+1));
+const dist=(ax,ay,bx,by)=>Math.hypot(ax-bx,ay-by);
+const TAU=Math.PI*2;
+function aabb(a,b){return a.x<b.x+b.w&&a.x+a.w>b.x&&a.y<b.y+b.h&&a.y+a.h>b.y;}
+
+//------------------------------------------------- audio (procedural)
+let actx=null, master=null, muted=false;
+let bgmTimer=null, bgmStep=0, bgmCur=-1;
+function initAudio(){
+  if(actx) return;
+  try{ actx=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){ return; }
+  master=actx.createGain(); master.gain.value=0.26; master.connect(actx.destination);
+}
+function blip(freq,dur,type,vol,when){
+  if(!actx||muted) return;
+  const t=actx.currentTime+(when||0);
+  const o=actx.createOscillator(), g=actx.createGain();
+  o.type=type||'square'; o.frequency.setValueAtTime(freq,t);
+  g.gain.setValueAtTime(0.0001,t);
+  g.gain.exponentialRampToValueAtTime(vol||0.2,t+0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t+dur+0.03);
+}
+function slide(f1,f2,dur,type,vol){
+  if(!actx||muted) return;
+  const t=actx.currentTime;
+  const o=actx.createOscillator(), g=actx.createGain();
+  o.type=type||'sawtooth'; o.frequency.setValueAtTime(f1,t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(20,f2),t+dur);
+  g.gain.setValueAtTime(vol||0.25,t); g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t+dur+0.03);
+}
+function noise(dur,vol,filt){
+  if(!actx||muted) return;
+  const t=actx.currentTime;
+  const n=Math.floor(actx.sampleRate*dur);
+  const buf=actx.createBuffer(1,n,actx.sampleRate);
+  const d=buf.getChannelData(0);
+  for(let i=0;i<n;i++) d[i]=(Math.random()*2-1)*Math.pow(1-i/n,1.4);
+  const src=actx.createBufferSource(); src.buffer=buf;
+  const f=actx.createBiquadFilter(); f.type='lowpass'; f.frequency.value=filt||1800;
+  const g=actx.createGain(); g.gain.value=vol||0.25;
+  src.connect(f); f.connect(g); g.connect(master); src.start(t);
+}
+// sfx
+const SFX={
+  sword(){ slide(190,60,0.16,'square',0.22); noise(0.10,0.16,2400); },
+  spin(){ slide(120,520,0.30,'sawtooth',0.22); noise(0.18,0.14,3200); },
+  hit(){ blip(5200,0.05,'triangle',0.20); blip(160,0.06,'square',0.18); },
+  hurt(){ slide(330,70,0.22,'square',0.28); noise(0.12,0.18,900); },
+  roll(){ noise(0.14,0.12,2200); },
+  bonfire(){ noise(0.5,0.18,600); blip(330,0.4,'triangle',0.10,0.02); blip(495,0.5,'triangle',0.08,0.06); },
+  chest(){ [523,659,784,1046].forEach((f,i)=>blip(f,0.18,'triangle',0.18,i*0.07)); },
+  mote(){ blip(880+Math.random()*300,0.05,'triangle',0.07); },
+  level(){ [523,659,784,1046,1318].forEach((f,i)=>blip(f,0.22,'triangle',0.2,i*0.06)); },
+  key(){ blip(988,0.1,'square',0.18); blip(1318,0.14,'square',0.16,0.08); },
+  door(){ noise(0.4,0.2,500); slide(120,80,0.4,'sawtooth',0.16); },
+  arrow(){ slide(700,300,0.12,'sawtooth',0.12); },
+  bossroar(){ slide(180,40,0.9,'sawtooth',0.34); noise(0.8,0.3,500); },
+  bosshit(){ blip(220,0.1,'sawtooth',0.22); noise(0.1,0.14,1400); },
+  win(){ [523,659,784,1046,1318,1046,1318,1568].forEach((f,i)=>blip(f,0.3,'triangle',0.22,i*0.12)); },
+  lose(){ [440,392,330,262,196].forEach((f,i)=>blip(f,0.4,'sawtooth',0.2,i*0.16)); },
+  parry(){ blip(2400,0.12,'triangle',0.2); slide(400,1800,0.18,'sine',0.16); }
+};
+// bgm: pentatonic random-walk + bass drone per area
+const PENTA=[0,3,5,7,10];
+function nf(semi){ return 220*Math.pow(2,semi/12); }
+const BGM=[
+  {root:0,  tempo:330, bass:[0,0,7,5],   mood:'warm'},   // village
+  {root:-2, tempo:300, bass:[0,7,5,3],   mood:'open'},    // field
+  {root:-5, tempo:280, bass:[0,0,3,0],   mood:'dark'},    // crypt
+  {root:-3, tempo:300, bass:[0,5,7,5],   mood:'cold'},    // peak
+  {root:-7, tempo:240, bass:[0,0,1,0],   mood:'boss'}     // castle
+];
+let bgmMel=8;
+function startBGM(idx){
+  if(bgmTimer){ clearInterval(bgmTimer); bgmTimer=null; }
+  bgmCur=idx; bgmStep=0;
+  const b=BGM[idx]||BGM[0];
+  bgmTimer=setInterval(()=>{
+    if(!actx||muted) return;
+    const b=BGM[bgmCur]||BGM[0];
+    // bass
+    const bass=b.bass[bgmStep%b.bass.length];
+    blip(nf(b.root+bass-12),0.32,'triangle',0.12);
+    if(b.mood==='dark'||b.mood==='boss') blip(nf(b.root+bass-24),0.5,'sine',0.16);
+    // melody random walk
+    if(Math.random()<0.78){
+      bgmMel=clamp(bgmMel+randi(-1,1),0,PENTA.length*3-1);
+      const oct=Math.floor(bgmMel/PENTA.length), st=PENTA[bgmMel%PENTA.length];
+      blip(nf(b.root+st+oct*12), b.mood==='warm'?0.22:0.16, b.mood==='boss'?'sawtooth':'square', 0.10);
+    }
+    bgmStep++;
+  }, b.tempo);
+}
+
+//------------------------------------------------- input
+const keys={}, pressed={};
+const BLOCK=['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'];
+addEventListener('keydown',e=>{
+  if(BLOCK.includes(e.code)) e.preventDefault();
+  if(!keys[e.code]) pressed[e.code]=true;
+  keys[e.code]=true;
+  if(!actx) initAudio();
+  if(e.code==='KeyM'){ muted=!muted; }
+});
+addEventListener('keyup',e=>{ keys[e.code]=false; });
+function jp(...codes){ return codes.some(c=>pressed[c]); }
+function kd(...codes){ return codes.some(c=>keys[c]); }
+const K={ up:['KeyW','ArrowUp'], down:['KeyS','ArrowDown'], left:['KeyA','ArrowLeft'], right:['KeyD','ArrowRight'],
+          atk:['KeyJ','KeyZ'], roll:['KeyK','KeyX','ShiftLeft','ShiftRight'],
+          act:['KeyE'], ok:['Space','Enter','KeyE'], pause:['Escape'] };
+
+//------------------------------------------------- palettes
+const PAL={
+  village:{ ground:'#2b3a24', g2:'#36482c', path:'#5a4a32', wall:'#6b5a3f', wallTop:'#8a7350',
+            tree:'#1f3a22', treeTop:'#2f5a32', water:'#244a6b', bridge:'#6b5230', hazard:'#7a3a2a', accent:'#e8a13c' },
+  field:{ ground:'#1d3326', g2:'#274430', path:'#4a4632', wall:'#3a4a35', wallTop:'#52684a',
+          tree:'#16331e', treeTop:'#235a2e', water:'#1b3a5e', bridge:'#5e4a2e', hazard:'#7a3a2a', accent:'#5ad6c8' },
+  crypt:{ ground:'#1a1626', g2:'#221d33', path:'#2a2540', wall:'#332b48', wallTop:'#4a3f66', floorT:true,
+          tree:'#2a2540', treeTop:'#3a3258', water:'#16203a', bridge:'#3a3258', hazard:'#5a2a4a', accent:'#9a7fd4' },
+  peak:{ ground:'#3a4452', g2:'#4a5666', path:'#6a7686', wall:'#7f93a8', wallTop:'#acc2d6', floorT:true,
+         tree:'#5a6a7a', treeTop:'#8aa6c0', water:'#3a6688', bridge:'#6a7280', hazard:'#7a3a2a', accent:'#7fd4ff' },
+  castle:{ ground:'#1a1018', g2:'#241620', path:'#2e1a26', wall:'#3a2030', wallTop:'#5a2e44', floorT:true,
+           tree:'#3a2030', treeTop:'#5a2e44', water:'#3a1018', bridge:'#4a2030', hazard:'#c8402a', accent:'#e85a6b' }
+};
+
+//------------------------------------------------- areas
+// geometry chars: # wall  T tree  ~ water  = bridge  . ground  , path  : floor  % hazard
+//                 x fwd-exit  z back-exit
+// special (replaced by floor, recorded): p start  a arrivalFromPrev  b arrivalFromNext
+//                 n npc  c chest  f bonfire  d door  h heartContainer
+//                 1 slime 2 bat 3 goblin 4 archer 5 golem L leader  w wraith  g boss
+const AREAS=[
+{ name:'灯火の村 トモシ', palKey:'village', floor:'.', darkness:0.42,
+  chestItems:['ハートのうつわ'],
+  npcLines:[
+    ['勇者よ…よくぞ目覚めた。','世界は闇に呑まれ、灯がひとつずつ奪われた。','その手の松明だけが、最後の希望だ。','敵を斬れば光が戻る。強くなるほど、見える世界は広がるだろう。'],
+    ['篝火に『E』で火を灯せば、その場は永遠に明るくなる。','灯した篝火は、倒れても蘇る場所になるぞ。'],
+    ['西へ進めば宵闇の野。その遥か先に魔王ノクスの城がある。','道中の宝箱と篝火を見逃すな。気をつけて、勇者よ。']
+  ],
+  map:[
+  '############################',
+  '#TT......TT......TT.....TTT#',
+  '#..........................#',
+  '#...####.......n....####...#',
+  '#...#..#............#..#...#',
+  '#...####.....f......####..b#',
+  '#.........................x#',
+  '#....p.......c...........xx#',
+  '#.........................x#',
+  '#...####............####..b#',
+  '#...#..#....n.......#..#...#',
+  '#...####............####...#',
+  '#..........................#',
+  '#TT......TT.....n.TT....TTT#',
+  '############################'
+]},
+{ name:'宵闇の野 ヨイノ', palKey:'field', floor:'.', darkness:0.66,
+  chestItems:['はがねの剣'],
+  npcLines:[],
+  map:[
+  '############################',
+  '#TT...1......2......TT....TT#',
+  'a..........................#',
+  'z....f...TT.......1.........#',
+  '#........~~~~~~~~...........#',
+  '#...1...~~~~~~~~~~....3.....#',
+  '#......============.........#',
+  '#...c...~~~~~~~~~~..........#',
+  '#........~~~~~~~~...2.......#',
+  '#...3.........L.............#',
+  '#....................f.....b#',
+  '#TT..2.........#####.......x#',
+  '#..........1...#dxx#........#',
+  '#TT............#####...TT...#',
+  '############################'
+]},
+{ name:'忘れられた地下回廊', palKey:'crypt', floor:':', darkness:0.90,
+  chestItems:['ハートのうつわ'],
+  npcLines:[],
+  map:[
+  '############################',
+  'a:::::2::::::3::::::::::::::#',
+  'z::::::::#:::::::::#:::4:::::#',
+  '#:::3::::::::::::::::::::::::#',
+  '#::#::::::#::::::#:::::#:::::#',
+  '#:::::c::::::::::::::::::::b#',
+  '#::::::::::::5::::::::::::::x#',
+  '#::#::::#:::::::::#:::::#::::#',
+  '#::::3:::::::f:::::::::::3::#',
+  '#:::::::::#:::::::::#:::::::#',
+  '#::4::::::::::h:::::::::4::::x',
+  '#::::::::#:::::::::#:::::::::#',
+  '#::::::::::::3::::::::::5:::#',
+  '#::::::::::::::::::::::::::::#',
+  '############################'
+]},
+{ name:'凍てつく霊峰 ヒエ', palKey:'peak', floor:'.', darkness:0.78,
+  chestItems:['ほのおの剣','ハートのうつわ'],
+  npcLines:[],
+  map:[
+  '############################',
+  'a.....2.........4..........#',
+  'z.........TT........TT.....#',
+  '#...5..............c....5..#',
+  '#......TT......TT...........#',
+  '#..........f...............#',
+  '#....TT.......h........TT..b#',
+  '#.........2..........4.....x#',
+  '#...TT.............TT......x#',
+  '#........5.................#',
+  '#...c...........2.....TT..b#',
+  '#......TT.........4.........#',
+  '#.............f............#',
+  '#TT....................TT..#',
+  '############################'
+]},
+{ name:'魔王城 ノクスフォート', palKey:'castle', floor:':', darkness:0.95,
+  chestItems:[],
+  npcLines:[],
+  boss:true,
+  map:[
+  '############################',
+  'a:::::3:::::::w::::::::::::::#',
+  '#:::::::#:::::::::#::::4:::::#',
+  '#:::5::::::::::::::::::::5:::#',
+  '#::#::::::#::%%%::#:::::#::::#',
+  '#:::::::::::%%%:::::::::::::#',
+  '#:::w::::::::::::::::::g::::#',
+  '#::::::::::::::::::::::::::::#',
+  '#::#::%%%::::::::%%%:::#::::#',
+  '#:::::::::::f:::::::::::::::#',
+  '#:::4:::::::::::::::w:::4:::#',
+  '#:::::::#:::::::::#::::::::::#',
+  '#:::5:::::::3:::::::::::5:::#',
+  '#::::::::::::::::::::::::::::#',
+  '############################'
+]}
+];
+
+//------------------------------------------------- enemy defs
+const EDEF={
+  slime:{hp:10,dmg:1,spd:0.55,r:11,col:'#7fd46b',exp:3,kind:'slime'},
+  bat:{hp:6,dmg:1,spd:1.5,r:9,col:'#b79ce8',exp:3,kind:'bat'},
+  goblin:{hp:18,dmg:2,spd:1.0,r:12,col:'#c98a4a',exp:6,kind:'goblin'},
+  archer:{hp:14,dmg:2,spd:0.8,r:11,col:'#cfd6e0',exp:6,kind:'archer'},
+  golem:{hp:46,dmg:3,spd:0.42,r:17,col:'#8fb6d4',exp:14,kind:'golem'},
+  leader:{hp:34,dmg:2,spd:1.05,r:14,col:'#f0c050',exp:22,kind:'goblin',dropsKey:true},
+  wraith:{hp:24,dmg:3,spd:1.2,r:13,col:'#6a4a8a',exp:12,kind:'wraith'}
+};
+const DIGIT={'1':'slime','2':'bat','3':'goblin','4':'archer','5':'golem','L':'leader','w':'wraith'};
+const SOLID=new Set(['#','T','~','D']); // D = closed door
+
+//------------------------------------------------- game state
+const player={ x:0,y:0,w:20,h:20,vx:0,vy:0, dir:'down', hp:6, maxHp:6, atk:5, level:1, exp:0, expNext:24,
+  keys:0, swordLv:0, invuln:0, attackTimer:0, attackDir:'down', spinTimer:0, swingId:0, hitSet:new Set(),
+  charging:false, chargeHold:0, atkHeldPrev:false, rollTimer:0, rollCd:0, rollDir:{x:0,y:1}, gold:0, walkAnim:0 };
+const CHARGE_FULL=34;
+
+const game={
+  state:'title', areaIdx:0, area:null, grid:null, pal:null,
+  enemies:[], projectiles:[], particles:[], motes:[], pickups:[], npcs:[], chests:[], bonfires:[], doors:[], exits:[], boss:null,
+  arrivalA:null, arrivalB:null, startP:null,
+  shakeT:0, shakeMag:0, hitstop:0, flashT:0, flashCol:'#fff', slowmo:0,
+  message:'', messageT:0, tutorialT:0, dialogue:null,
+  transition:null, bossIntroShown:false, bossActive:false, t:0,
+  respawn:{areaIdx:0,gx:5,gy:7},
+  opened:new Set(), lit:new Set(), takenH:new Set(), openDoors:new Set(), takenSword:new Set()
+};
+
+//------------------------------------------------- area build
+function tcx(gx){ return gx*TILE+TILE/2; }
+function tcy(gy){ return gy*TILE+TILE/2; }
+
+function buildArea(idx, entry){
+  const A=AREAS[idx]; game.areaIdx=idx; game.area=A; game.pal=PAL[A.palKey];
+  game.enemies=[]; game.projectiles=[]; game.particles=[]; game.motes=[]; game.pickups=[];
+  game.npcs=[]; game.chests=[]; game.bonfires=[]; game.doors=[]; game.exits=[]; game.boss=null; game.bossActive=false;
+  game.arrivalA=game.arrivalB=game.startP=null;
+  const grid=[]; let chestI=0, npcI=0;
+  for(let y=0;y<MAP_H;y++){
+    const row=A.map[y]||''; const line=[];
+    for(let x=0;x<MAP_W;x++){
+      let c=row[x]||A.floor;
+      const key=idx+':'+x+','+y;
+      if(c==='p'){ game.startP={x,y}; c=A.floor; }
+      else if(c==='a'){ game.arrivalA={x,y}; c=A.floor; }
+      else if(c==='b'){ game.arrivalB={x,y}; c=A.floor; }
+      else if(c==='x'){ game.exits.push({x,y,dir:'fwd'}); /* keep visual */ }
+      else if(c==='z'){ game.exits.push({x,y,dir:'back'}); }
+      else if(c==='n'){ const lines=A.npcLines[npcI]||['…']; game.npcs.push({x,y,lines}); npcI++; c=A.floor; }
+      else if(c==='c'){ const item=A.chestItems[chestI]||'こばん'; const op=game.opened.has(key);
+                        game.chests.push({x,y,item,opened:op,key}); chestI++; c=A.floor; }
+      else if(c==='f'){ const isLit=game.lit.has(key)||(idx===0); game.bonfires.push({x,y,lit:isLit,key,glow:0}); c=A.floor; }
+      else if(c==='h'){ if(!game.takenH.has(key)) game.pickups.push({x:tcx(x),y:tcy(y),type:'container',key,bob:Math.random()*TAU}); c=A.floor; }
+      else if(c==='d'){ c=game.openDoors.has(key)?A.floor:'D'; if(c==='D') game.doors.push({x,y,key}); }
+      else if(c==='g'){ spawnBoss(x,y); c=A.floor; }
+      else if(DIGIT[c]){ spawnEnemy(DIGIT[c],x,y); c=A.floor; }
+      line.push(c);
+    }
+    grid.push(line);
+  }
+  game.grid=grid;
+  // place player
+  let s=game.startP;
+  if(entry==='a'&&game.arrivalA) s=game.arrivalA;
+  else if(entry==='b'&&game.arrivalB) s=game.arrivalB;
+  else if(entry==='p'&&game.startP) s=game.startP;
+  else s=game.arrivalA||game.startP||{x:2,y:2};
+  player.x=tcx(s.x)-player.w/2; player.y=tcy(s.y)-player.h/2; player.vx=player.vy=0;
+  // bgm
+  if(bgmCur!==idx||!bgmTimer) startBGM(idx);
+  // boss intro
+  if(A.boss && !game.bossIntroShown){
+    game.bossIntroShown=true;
+    openDialogue('魔王ノクス',['……よくぞ来た、最後の灯よ。','その小さな火を、私が喰らい尽くしてやろう。','闇に呑まれ、消えるがいい！']);
+    SFX.bossroar();
+  }
+}
+
+function spawnEnemy(type,gx,gy){
+  const d=EDEF[type]; if(!d) return;
+  game.enemies.push({ x:tcx(gx)-d.r, y:tcy(gy)-d.r, w:d.r*2, h:d.r*2, vx:0,vy:0,
+    type, kind:d.kind, hp:d.hp, maxHp:d.hp, dmg:d.dmg, spd:d.spd, r:d.r, col:d.col, exp:d.exp,
+    dropsKey:!!d.dropsKey, flash:0, t:Math.random()*100, windup:0, cd:randi(40,90),
+    phase:Math.random()*TAU, knock:0, vis:0, homeX:tcx(gx), homeY:tcy(gy) });
+}
+function spawnBoss(gx,gy){
+  game.boss={ x:tcx(gx)-26, y:tcy(gy)-26, w:52, h:52, vx:0,vy:0, hp:140, maxHp:140, r:26,
+    flash:0, t:0, phase:1, atkCd:90, dashT:0, dashVX:0, dashVY:0, mode:'idle', spin:0, adds:0 };
+}
+
+//------------------------------------------------- collision
+function solidAt(px,py){
+  const gx=Math.floor(px/TILE), gy=Math.floor(py/TILE);
+  if(gx<0||gy<0||gx>=MAP_W||gy>=MAP_H) return true;
+  return SOLID.has(game.grid[gy][gx]);
+}
+function rectSolid(x,y,w,h){
+  return solidAt(x,y)||solidAt(x+w-1,y)||solidAt(x,y+h-1)||solidAt(x+w-1,y+h-1)||
+         solidAt(x+w/2,y)||solidAt(x+w/2,y+h-1)||solidAt(x,y+h/2)||solidAt(x+w-1,y+h/2);
+}
+function moveEnt(e,dx,dy){
+  const steps=Math.max(1,Math.ceil((Math.abs(dx)+Math.abs(dy))/4));
+  const sx=dx/steps, sy=dy/steps;
+  for(let i=0;i<steps;i++){
+    if(!rectSolid(e.x+sx,e.y,e.w,e.h)) e.x+=sx; else { e.vx=0; }
+    if(!rectSolid(e.x,e.y+sy,e.w,e.h)) e.y+=sy; else { e.vy=0; }
+  }
+}
+function hazardAt(cx,cy){
+  const gx=Math.floor(cx/TILE), gy=Math.floor(cy/TILE);
+  if(gx<0||gy<0||gx>=MAP_W||gy>=MAP_H) return false;
+  return game.grid[gy][gx]==='%';
+}
+
+//------------------------------------------------- effects
+function shake(mag){ game.shakeMag=Math.max(game.shakeMag,mag); game.shakeT=Math.max(game.shakeT,10); }
+function flash(col,frames){ game.flashCol=col; game.flashT=Math.max(game.flashT,frames||6); }
+function burst(x,y,n,col,spd,life,grav){
+  for(let i=0;i<n;i++){ const a=Math.random()*TAU, s=rand(spd*0.4,spd);
+    game.particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:life||30,max:life||30,col,
+      size:rand(2,5),grav:grav?0.18:0,tri:Math.random()<0.6,rot:Math.random()*TAU,vr:rand(-0.3,0.3)}); }
+}
+function toast(txt){ game.message=txt; game.messageT=140; }
+
+//------------------------------------------------- combat
+function pcx(){ return player.x+player.w/2; }
+function pcy(){ return player.y+player.h/2; }
+function dirVec(d){ return d==='up'?{x:0,y:-1}:d==='down'?{x:0,y:1}:d==='left'?{x:-1,y:0}:{x:1,y:0}; }
+
+function normalSwing(){
+  player.attackTimer=15; player.attackDir=player.dir; player.swingId++; player.hitSet=new Set();
+  SFX.sword();
+  // swish particles
+  const v=dirVec(player.dir);
+  burst(pcx()+v.x*22, pcy()+v.y*22, 5, '#ffe6a0', 2.5, 16);
+}
+function spinAttack(){
+  player.spinTimer=26; player.swingId++; player.hitSet=new Set();
+  SFX.spin(); shake(10); flash('#fff3c0',5);
+  burst(pcx(),pcy(),18,'#ffd98a',4,26);
+}
+function swingHitbox(){
+  const v=dirVec(player.attackDir), reach=30;
+  if(v.x!==0) return {x: v.x>0?pcx():pcx()-reach, y:pcy()-22, w:reach, h:44};
+  return {x:pcx()-22, y: v.y>0?pcy():pcy()-reach, w:44, h:reach};
+}
+function resolveAttack(){
+  let hb=null, circ=false, R=0;
+  if(player.spinTimer>0){ circ=true; R=52; }
+  else if(player.attackTimer>0 && player.attackTimer<=11 && player.attackTimer>=3){ hb=swingHitbox(); }
+  else return;
+  const dmg=playerAtk()*(circ?1.4:1);
+  const v=dirVec(player.attackDir);
+  // enemies
+  for(const e of game.enemies){
+    if(player.hitSet.has(e)) continue;
+    const hit = circ ? dist(pcx(),pcy(), e.x+e.w/2, e.y+e.h/2) < R+e.r
+                     : aabb(hb,e);
+    if(hit){ hitEnemy(e,dmg, circ?{x:(e.x+e.w/2-pcx()),y:(e.y+e.h/2-pcy())}:v); player.hitSet.add(e); }
+  }
+  // boss
+  const b=game.boss;
+  if(b && !player.hitSet.has(b)){
+    const hit = circ ? dist(pcx(),pcy(), b.x+b.w/2, b.y+b.h/2) < R+b.r : aabb(hb,b);
+    if(hit){ hitBoss(b,dmg); player.hitSet.add(b); }
+  }
+  // deflect enemy projectiles
+  for(const pr of game.projectiles){
+    if(!pr.enemy) continue;
+    const ok = circ ? dist(pcx(),pcy(),pr.x,pr.y)<R+6 : (pr.x>hb.x&&pr.x<hb.x+hb.w&&pr.y>hb.y&&pr.y<hb.y+hb.h);
+    if(ok){ pr.dead=true; burst(pr.x,pr.y,6,'#ffe6a0',3,18); SFX.hit(); }
+  }
+}
+function playerAtk(){ return player.atk + (player.swordLv>=1?3:0) + (player.swordLv>=2?5:0); }
+
+function hitEnemy(e,dmg,kv){
+  e.hp-=dmg; e.flash=8; game.hitstop=Math.max(game.hitstop,5); shake(7); SFX.hit();
+  const ang=Math.atan2(kv.y,kv.x); e.knock=12; e.kx=Math.cos(ang); e.ky=Math.sin(ang);
+  burst(e.x+e.w/2, e.y+e.h/2, 7, e.col, 3.5, 20);
+  if(e.hp<=0) killEnemy(e);
+}
+function killEnemy(e){
+  const cx=e.x+e.w/2, cy=e.y+e.h/2;
+  burst(cx,cy,18,e.col,5,34,true); burst(cx,cy,8,'#fff',4,24);
+  shake(9); game.hitstop=Math.max(game.hitstop,7);
+  for(let i=0;i<e.exp;i++) game.motes.push({x:cx+rand(-10,10),y:cy+rand(-10,10),vx:rand(-2,2),vy:rand(-2,2),delay:randi(4,16)});
+  if(e.dropsKey){ game.pickups.push({x:cx,y:cy,type:'key',bob:0}); }
+  else { const r=Math.random(); if(r<0.32) game.pickups.push({x:cx,y:cy,type:'heart',bob:0}); else if(r<0.5) game.pickups.push({x:cx,y:cy,type:'gold',bob:0}); }
+  const i=game.enemies.indexOf(e); if(i>=0) game.enemies.splice(i,1);
+  player.gold+=2;
+}
+function hitBoss(b,dmg){
+  b.hp-=dmg; b.flash=8; game.hitstop=Math.max(game.hitstop,6); shake(8); SFX.bosshit();
+  burst(b.x+b.w/2,b.y+b.h/2,8,'#e85a6b',4,22);
+  if(b.hp<=0) bossDie(b);
+}
+function bossDie(b){
+  const cx=b.x+b.w/2, cy=b.y+b.h/2;
+  burst(cx,cy,60,'#e85a6b',7,60,true); burst(cx,cy,40,'#ffd98a',6,70); burst(cx,cy,30,'#fff',5,50);
+  shake(24); flash('#fff',24); game.boss=null; game.bossActive=false;
+  SFX.win();
+  setTimeout(()=>{ game.state='victory'; },900);
+}
+
+function damagePlayer(dmg,sx,sy){
+  if(player.invuln>0||player.rollTimer>0||game.state!=='play') return;
+  player.hp-=dmg; player.invuln=64; flash('#e85a6b',6); shake(11); SFX.hurt();
+  const a=Math.atan2(pcy()-sy,pcx()-sx); player.vx=Math.cos(a)*7; player.vy=Math.sin(a)*7;
+  burst(pcx(),pcy(),8,'#e85a6b',3.5,20);
+  if(player.hp<=0){ player.hp=0; die(); }
+}
+function die(){
+  game.state='gameover'; SFX.lose();
+  if(bgmTimer){ clearInterval(bgmTimer); bgmTimer=null; bgmCur=-1; }
+}
+
+//------------------------------------------------- level / pickups
+function gainExp(n){
+  player.exp+=n;
+  while(player.exp>=player.expNext){
+    player.exp-=player.expNext; player.level++;
+    player.expNext=Math.floor(24+(player.level-1)*player.level*5);
+    player.maxHp+=1; player.atk+=1; player.hp=player.maxHp;
+    SFX.level(); flash('#ffd98a',10); shake(6);
+    burst(pcx(),pcy(),26,'#ffd98a',5,40);
+    toast('レベル '+player.level+'！ 視界が広がった');
+  }
+}
+function torchRadius(){
+  let r=92+(player.level-1)*12;
+  r=clamp(r,92,300);
+  if(player.invuln>40) r*=0.78;
+  return r + Math.sin(game.t*0.3)*3;
+}
+function collectPickup(p){
+  if(p.type==='heart'){ player.hp=clamp(player.hp+2,0,player.maxHp); blip(880,0.12,'triangle',0.18); burst(p.x,p.y,8,'#e85a6b',3,20); }
+  else if(p.type==='gold'){ player.gold+=5; SFX.mote(); }
+  else if(p.type==='key'){ player.keys++; SFX.key(); toast('かぎ を手に入れた'); burst(p.x,p.y,12,'#f0c050',3,24); }
+  else if(p.type==='container'){ player.maxHp+=2; player.hp=player.maxHp; if(p.key) game.takenH.add(p.key);
+       SFX.chest(); flash('#e85a6b',8); toast('ハートのうつわ！ 最大HPが増えた'); burst(p.x,p.y,20,'#e85a6b',4,34); }
+}
+
+//------------------------------------------------- dialogue
+function openDialogue(name,lines){ game.dialogue={name,lines,idx:0}; game.state='dialogue'; }
+function advanceDialogue(){
+  const d=game.dialogue; if(!d) return;
+  d.idx++; blip(660,0.05,'square',0.1);
+  if(d.idx>=d.lines.length){ game.dialogue=null; game.state='play'; }
+}
+
+//------------------------------------------------- interact
+function tryInteract(){
+  const px=pcx(), py=pcy();
+  // npc
+  for(const n of game.npcs){ if(dist(px,py,tcx(n.x),tcy(n.y))<40){ openDialogue('村人',n.lines); return; } }
+  // bonfire
+  for(const f of game.bonfires){ if(!f.lit && dist(px,py,tcx(f.x),tcy(f.y))<42){
+    f.lit=true; game.lit.add(f.key); game.respawn={areaIdx:game.areaIdx,gx:f.x,gy:f.y};
+    player.hp=player.maxHp; SFX.bonfire(); flash('#e8a13c',12); burst(tcx(f.x),tcy(f.y),30,'#e8a13c',4,46,true);
+    toast('篝火を灯した。ここが蘇りの地となる'); return; } }
+  // chest
+  for(const c of game.chests){ if(!c.opened && dist(px,py,tcx(c.x),tcy(c.y))<42){
+    c.opened=true; game.opened.add(c.key); SFX.chest(); flash('#ffd98a',10); burst(tcx(c.x),tcy(c.y),22,'#ffd98a',4,40,true);
+    grantItem(c.item); return; } }
+}
+function grantItem(item){
+  if(item==='はがねの剣'){ player.swordLv=Math.max(player.swordLv,1); toast('はがねの剣！ 攻撃力が上がった'); }
+  else if(item==='ほのおの剣'){ player.swordLv=Math.max(player.swordLv,2); toast('ほのおの剣！ 斬撃が炎をまとう'); flash('#e8a13c',12); }
+  else if(item==='ハートのうつわ'){ player.maxHp+=2; player.hp=player.maxHp; toast('ハートのうつわ！ 最大HPが増えた'); }
+  else { player.gold+=10; toast(item+' を手に入れた'); }
+}
+
+//------------------------------------------------- transitions
+function checkExit(){
+  const gx=Math.floor(pcx()/TILE), gy=Math.floor(pcy()/TILE);
+  for(const ex of game.exits){
+    if(ex.x===gx && ex.y===gy){
+      if(ex.dir==='fwd' && game.areaIdx<AREAS.length-1) startTransition(game.areaIdx+1,'a');
+      else if(ex.dir==='back' && game.areaIdx>0) startTransition(game.areaIdx-1,'b');
+      return;
+    }
+  }
+}
+function startTransition(target,entry){
+  game.transition={t:0,phase:'out',target,entry}; game.state='transition';
+}
+function checkDoors(){
+  if(player.keys<=0) return;
+  const gx=Math.floor(pcx()/TILE), gy=Math.floor(pcy()/TILE);
+  for(const dr of game.doors.slice()){
+    if(Math.abs(dr.x-gx)<=1 && Math.abs(dr.y-gy)<=1){
+      // open if adjacent & facing-ish
+      if(game.grid[dr.y][dr.x]==='D'){
+        game.grid[dr.y][dr.x]=game.area.floor; game.openDoors.add(dr.key); player.keys--;
+        SFX.door(); shake(8); burst(tcx(dr.x),tcy(dr.y),16,'#8a7350',3,30,true);
+        toast('かぎで扉を開けた');
+        const i=game.doors.indexOf(dr); if(i>=0) game.doors.splice(i,1);
+      }
+    }
+  }
+}
+
+//============================================================= UPDATE
+function update(){
+  game.t++;
+  if(game.shakeT>0){ game.shakeT--; if(game.shakeT<=0) game.shakeMag=0; }
+  if(game.flashT>0) game.flashT--;
+  if(game.messageT>0) game.messageT--;
+  if(game.hitstop>0){ game.hitstop--; return; }
+
+  if(game.state==='play') updatePlay();
+  else if(game.state==='transition') updateTransition();
+}
+
+function updateTransition(){
+  const tr=game.transition; tr.t++;
+  if(tr.phase==='out' && tr.t>=14){ buildArea(tr.target,tr.entry); tr.phase='in'; tr.t=0; }
+  else if(tr.phase==='in' && tr.t>=14){ game.transition=null; game.state='play'; }
+}
+
+function updatePlay(){
+  // ---- input → movement
+  let dx=0,dy=0;
+  if(kd(...K.left)) dx-=1; if(kd(...K.right)) dx+=1;
+  if(kd(...K.up)) dy-=1; if(kd(...K.down)) dy+=1;
+  if(dx&&dy){ dx*=0.707; dy*=0.707; }
+  if(dx||dy){ player.dir = Math.abs(dx)>Math.abs(dy)?(dx>0?'right':'left'):(dy>0?'down':'up'); player.walkAnim+=0.25; }
+  else player.walkAnim=0;
+
+  // roll
+  if(player.rollCd>0) player.rollCd--;
+  if(jp(...K.roll) && player.rollTimer<=0 && player.rollCd<=0){
+    const v=(dx||dy)?{x:dx,y:dy}:dirVec(player.dir);
+    const m=Math.hypot(v.x,v.y)||1; player.rollDir={x:v.x/m,y:v.y/m};
+    player.rollTimer=15; player.rollCd=34; player.invuln=Math.max(player.invuln,15); SFX.roll();
+    burst(pcx(),pcy(),8,'#cfd6e0',2.5,16);
+  }
+
+  let spd=2.5;
+  if(player.rollTimer>0){ player.rollTimer--; spd=5.6; dx=player.rollDir.x; dy=player.rollDir.y;
+    if(game.t%2===0) burst(pcx(),pcy(),1,'#9aa6c0',1.2,12); }
+
+  // knockback velocity decays
+  player.x+=player.vx; player.y+=player.vy;
+  if(rectSolid(player.x,player.y,player.w,player.h)){ player.x-=player.vx; player.y-=player.vy; }
+  player.vx*=0.8; player.vy*=0.8;
+  if(Math.abs(player.vx)<0.1) player.vx=0; if(Math.abs(player.vy)<0.1) player.vy=0;
+
+  moveEnt(player,dx*spd,dy*spd);
+  if(player.invuln>0) player.invuln--;
+
+  // hazard tiles
+  if(player.invuln<=0 && player.rollTimer<=0 && hazardAt(pcx(),pcy()) && game.t%30===0){
+    damagePlayer(1, pcx(), pcy()+40);
+  }
+
+  // attack (charge on hold)
+  const held=kd(...K.atk);
+  if(held && !player.atkHeldPrev){ player.charging=true; player.chargeHold=0; }
+  if(player.charging && held) player.chargeHold++;
+  if(!held && player.atkHeldPrev && player.charging){
+    if(player.attackTimer<=0 && player.spinTimer<=0){
+      if(player.chargeHold>=CHARGE_FULL) spinAttack(); else normalSwing();
+    }
+    player.charging=false;
+  }
+  player.atkHeldPrev=held;
+  if(player.attackTimer>0) player.attackTimer--;
+  if(player.spinTimer>0) player.spinTimer--;
+  if(player.attackTimer>0||player.spinTimer>0) resolveAttack();
+
+  // interact
+  if(jp(...K.act)) { tryInteract(); }
+
+  // doors & exits
+  checkDoors(); checkExit();
+
+  // ---- enemies
+  for(const e of game.enemies) updateEnemy(e);
+  // ---- boss
+  if(game.boss) updateBoss(game.boss);
+  // ---- projectiles
+  updateProjectiles();
+  // ---- motes
+  updateMotes();
+  // ---- pickups
+  for(const p of game.pickups.slice()){
+    p.bob+=0.15;
+    if(dist(pcx(),pcy(),p.x,p.y)<player.w/2+12){ collectPickup(p); const i=game.pickups.indexOf(p); if(i>=0) game.pickups.splice(i,1); }
+  }
+  // ---- particles
+  updateParticles();
+  // bonfire glow anim
+  for(const f of game.bonfires) if(f.lit) f.glow+=0.2;
+  // pause
+  if(jp(...K.pause)) game.state='pause';
+}
+
+function updateEnemy(e){
+  if(e.flash>0) e.flash--;
+  const px=pcx(), py=pcy(), cx=e.x+e.w/2, cy=e.y+e.h/2;
+  const d=dist(px,py,cx,cy);
+  e.vis=clamp(1-(d-40)/torchRadius(),0,1);
+  e.t++;
+  // knockback
+  if(e.knock>0){ moveEnt(e, e.kx*e.knock*0.5, e.ky*e.knock*0.5); e.knock*=0.8; if(e.knock<0.5) e.knock=0; return; }
+  let ax=0,ay=0; const ang=Math.atan2(py-cy,px-cx);
+  if(e.kind==='slime'){
+    if(e.t%90<60){ ax=Math.cos(ang)*e.spd; ay=Math.sin(ang)*e.spd; }
+    else { ax=Math.cos(ang)*e.spd*2.2; ay=Math.sin(ang)*e.spd*2.2; } // hop
+  } else if(e.kind==='bat'){
+    e.phase+=0.18; const perp=ang+Math.PI/2;
+    ax=Math.cos(ang)*e.spd + Math.cos(perp)*Math.sin(e.phase)*1.4;
+    ay=Math.sin(ang)*e.spd + Math.sin(perp)*Math.sin(e.phase)*1.4;
+  } else if(e.kind==='goblin'){
+    if(d<60){ if(e.windup<=0 && e.cd<=0){ e.windup=26; e.cd=80; } }
+    if(e.windup>0){ e.windup--; ax=ay=0; if(e.windup===0){ const m=4.2; e.vx=Math.cos(ang)*m; e.vy=Math.sin(ang)*m; } }
+    else { ax=Math.cos(ang)*e.spd; ay=Math.sin(ang)*e.spd; }
+    if(e.cd>0) e.cd--;
+    e.vx*=0.86; e.vy*=0.86; ax+=e.vx; ay+=e.vy;
+  } else if(e.kind==='archer'){
+    if(d<120){ ax=-Math.cos(ang)*e.spd; ay=-Math.sin(ang)*e.spd; } // back away
+    else if(d>200){ ax=Math.cos(ang)*e.spd; ay=Math.sin(ang)*e.spd; }
+    if(e.cd<=0 && d<320 && e.vis>0.05){ shootArrow(cx,cy,ang,e.dmg); e.cd=110; } else e.cd--;
+  } else if(e.kind==='golem'){
+    ax=Math.cos(ang)*e.spd; ay=Math.sin(ang)*e.spd;
+    if(d<90 && e.cd<=0){ // slam ring
+      for(let i=0;i<8;i++){ const a=i/8*TAU; game.projectiles.push({x:cx,y:cy,vx:Math.cos(a)*2.4,vy:Math.sin(a)*2.4,life:50,enemy:true,dmg:e.dmg,r:6,col:'#7fd4ff'}); }
+      shake(8); SFX.bosshit(); e.cd=160;
+    } else if(e.cd>0) e.cd--;
+  } else if(e.kind==='wraith'){
+    // teleport-ish: fade, jump toward behind player
+    e.t++;
+    if(e.cd<=0){ // blink near player
+      const ba=ang+Math.PI; e.x=px+Math.cos(ba)*60-e.w/2; e.y=py+Math.sin(ba)*60-e.h/2; e.cd=120; e.windup=20;
+      burst(cx,cy,10,'#6a4a8a',3,22);
+    } else e.cd--;
+    if(e.windup>0){ e.windup--; ax=Math.cos(ang)*e.spd*2.4; ay=Math.sin(ang)*e.spd*2.4; }
+    else { ax=Math.cos(ang)*e.spd*0.6; ay=Math.sin(ang)*e.spd*0.6; }
+  }
+  moveEnt(e,ax,ay);
+  // contact damage
+  if(aabb(player,e) && player.invuln<=0 && player.rollTimer<=0) damagePlayer(e.dmg, cx, cy);
+}
+
+function shootArrow(x,y,ang,dmg){
+  game.projectiles.push({x,y,vx:Math.cos(ang)*4.2,vy:Math.sin(ang)*4.2,life:120,enemy:true,dmg,r:5,col:'#e8d8a0',arrow:true,ang});
+  SFX.arrow();
+}
+function updateProjectiles(){
+  for(const p of game.projectiles.slice()){
+    p.x+=p.vx; p.y+=p.vy; p.life--;
+    if(p.life<=0||p.dead){ game.projectiles.splice(game.projectiles.indexOf(p),1); continue; }
+    if(solidAt(p.x,p.y)){ burst(p.x,p.y,4,p.col,2,14); game.projectiles.splice(game.projectiles.indexOf(p),1); continue; }
+    if(p.enemy && dist(p.x,p.y,pcx(),pcy())<player.w/2+p.r && player.invuln<=0 && player.rollTimer<=0){
+      damagePlayer(p.dmg,p.x,p.y); game.projectiles.splice(game.projectiles.indexOf(p),1);
+    } else if(p.enemy && player.rollTimer>0 && dist(p.x,p.y,pcx(),pcy())<24){
+      // perfect dodge!
+      game.slowmo=10; flash('#fff',5); SFX.parry(); gainExp(2); p.dead=true;
+    }
+  }
+}
+function updateMotes(){
+  for(const m of game.motes.slice()){
+    if(m.delay>0){ m.delay--; m.x+=m.vx; m.y+=m.vy; m.vx*=0.9; m.vy*=0.9; continue; }
+    const a=Math.atan2(pcy()-m.y,pcx()-m.x), d=dist(m.x,m.y,pcx(),pcy());
+    const sp=clamp(2+d*0.04,2,9); m.x+=Math.cos(a)*sp; m.y+=Math.sin(a)*sp;
+    if(d<16){ gainExp(1); if(Math.random()<0.3) SFX.mote(); game.motes.splice(game.motes.indexOf(m),1); }
+  }
+}
+function updateParticles(){
+  for(const p of game.particles.slice()){
+    p.x+=p.vx; p.y+=p.vy; p.vy+=p.grav; p.vx*=0.97; p.life--; if(p.tri) p.rot+=p.vr;
+    if(p.life<=0) game.particles.splice(game.particles.indexOf(p),1);
+  }
+}
+
+//------------------------------------------------- boss
+function updateBoss(b){
+  if(b.flash>0) b.flash--;
+  b.t++;
+  const px=pcx(), py=pcy(), cx=b.x+b.w/2, cy=b.y+b.h/2;
+  const d=dist(px,py,cx,cy), ang=Math.atan2(py-cy,px-cx);
+  game.bossActive=true;
+  const ratio=b.hp/b.maxHp;
+  const newPhase = ratio>0.66?1: ratio>0.33?2:3;
+  if(newPhase!==b.phase){ b.phase=newPhase; flash('#e85a6b',12); shake(14); SFX.bossroar();
+    if(b.phase===2){ for(let i=0;i<2;i++){ const a=i*Math.PI; spawnBoss; const wx=clamp(cx+Math.cos(a)*70,40,PLAY_W-40), wy=clamp(cy+Math.sin(a)*70,40,PLAY_H-40);
+        game.enemies.push(Object.assign(makeEnemy('wraith'),{x:wx-13,y:wy-13})); } } }
+
+  // dash mode
+  if(b.dashT>0){ b.dashT--; moveEnt(b,b.dashVX,b.dashVY); b.dashVX*=0.97; b.dashVY*=0.97;
+    if(game.t%2===0) burst(cx,cy,2,'#e85a6b',2,16);
+    if(aabb(player,b)) damagePlayer(3,cx,cy);
+    return;
+  }
+  // normal chase
+  const chaseSpd = b.phase===3?1.5:b.phase===2?1.1:0.85;
+  moveEnt(b, Math.cos(ang)*chaseSpd, Math.sin(ang)*chaseSpd);
+  if(aabb(player,b) && player.invuln<=0 && player.rollTimer<=0) damagePlayer(2,cx,cy);
+
+  b.atkCd--;
+  if(b.atkCd<=0){
+    const roll=Math.random();
+    if(b.phase>=1 && roll<0.4){ // crescent projectiles
+      const spread=b.phase===3?5:3;
+      for(let i=-spread;i<=spread;i++){ const a=ang+i*0.18; game.projectiles.push({x:cx,y:cy,vx:Math.cos(a)*3.4,vy:Math.sin(a)*3.4,life:130,enemy:true,dmg:2,r:7,col:'#9a4ad4'}); }
+      SFX.bosshit(); b.atkCd=b.phase===3?60:90;
+    } else if(roll<0.75){ // dash
+      b.dashT=26; b.dashVX=Math.cos(ang)*8; b.dashVY=Math.sin(ang)*8; SFX.bossroar(); b.atkCd=b.phase===3?70:100;
+      flash('#3a0010',4);
+    } else { // bullet ring (phase 2/3)
+      const n=b.phase===3?14:10;
+      for(let i=0;i<n;i++){ const a=i/n*TAU+b.t*0.05; game.projectiles.push({x:cx,y:cy,vx:Math.cos(a)*2.8,vy:Math.sin(a)*2.8,life:120,enemy:true,dmg:2,r:6,col:'#e85a6b'}); }
+      SFX.bosshit(); b.atkCd=b.phase===3?80:120;
+    }
+  }
+}
+function makeEnemy(type){ const d=EDEF[type]; return { x:0,y:0,w:d.r*2,h:d.r*2,vx:0,vy:0,type,kind:d.kind,hp:d.hp,maxHp:d.hp,dmg:d.dmg,spd:d.spd,r:d.r,col:d.col,exp:d.exp,dropsKey:false,flash:0,t:0,windup:0,cd:60,phase:0,knock:0,vis:0 }; }
+
+//============================================================= RENDER
+function drawTile(c,x,y,P){
+  const sx=x*TILE, sy=y*TILE;
+  if(c==='#'){ ctx.fillStyle=P.wall; ctx.fillRect(sx,sy,TILE,TILE); ctx.fillStyle=P.wallTop; ctx.fillRect(sx,sy,TILE,7);
+    ctx.fillStyle='rgba(0,0,0,0.18)'; ctx.fillRect(sx,sy+TILE-5,TILE,5); }
+  else if(c==='T'){ ctx.fillStyle=P.ground; ctx.fillRect(sx,sy,TILE,TILE);
+    ctx.fillStyle=P.tree; ctx.beginPath(); ctx.arc(sx+16,sy+16,14,0,TAU); ctx.fill();
+    ctx.fillStyle=P.treeTop; ctx.beginPath(); ctx.arc(sx+13,sy+12,8,0,TAU); ctx.fill(); }
+  else if(c==='~'){ ctx.fillStyle=P.water; ctx.fillRect(sx,sy,TILE,TILE);
+    ctx.strokeStyle='rgba(255,255,255,0.12)'; ctx.lineWidth=1.5; ctx.beginPath();
+    const o=Math.sin((x+y+game.t*0.04))*3; ctx.moveTo(sx+3,sy+12+o); ctx.lineTo(sx+29,sy+12+o); ctx.moveTo(sx+3,sy+22-o); ctx.lineTo(sx+29,sy+22-o); ctx.stroke(); }
+  else if(c==='='){ ctx.fillStyle=P.water; ctx.fillRect(sx,sy,TILE,TILE); ctx.fillStyle=P.bridge; ctx.fillRect(sx,sy+4,TILE,TILE-8);
+    ctx.fillStyle='rgba(0,0,0,0.25)'; for(let i=0;i<4;i++) ctx.fillRect(sx+i*8+3,sy+4,2,TILE-8); }
+  else if(c===','){ ctx.fillStyle=P.path; ctx.fillRect(sx,sy,TILE,TILE);
+    ctx.fillStyle='rgba(0,0,0,0.10)'; ctx.fillRect(sx+6,sy+8,4,4); ctx.fillRect(sx+20,sy+18,4,4); }
+  else if(c==='%'){ ctx.fillStyle=P.hazard; ctx.fillRect(sx,sy,TILE,TILE);
+    const f=0.5+0.5*Math.sin(game.t*0.2+x+y); ctx.fillStyle='rgba(255,120,40,'+(0.3+f*0.4)+')'; ctx.fillRect(sx+4,sy+4,TILE-8,TILE-8); }
+  else if(c==='D'){ ctx.fillStyle=P.wall; ctx.fillRect(sx,sy,TILE,TILE); ctx.fillStyle=P.accent; ctx.fillRect(sx+6,sy+4,TILE-12,TILE-8);
+    ctx.fillStyle='#3a2a10'; ctx.fillRect(sx+13,sy+14,6,8); }
+  else if(c==='x'||c==='z'){ // exit stairs/portal
+    ctx.fillStyle=P.path; ctx.fillRect(sx,sy,TILE,TILE);
+    const g=0.5+0.5*Math.sin(game.t*0.12);
+    ctx.fillStyle='rgba(122,212,255,'+(0.25+g*0.35)+')'; ctx.beginPath(); ctx.arc(sx+16,sy+16,11,0,TAU); ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,0.5)'; ctx.fillRect(sx+13,sy+8,6,16); }
+  else { // ground / floor
+    ctx.fillStyle=P.ground; ctx.fillRect(sx,sy,TILE,TILE);
+    ctx.fillStyle=P.g2; if((x+y)%2===0){ ctx.fillRect(sx+4,sy+6,5,5); ctx.fillRect(sx+20,sy+18,4,4); }
+    if(P.floorT){ ctx.strokeStyle='rgba(255,255,255,0.04)'; ctx.strokeRect(sx+0.5,sy+0.5,TILE,TILE); }
+  }
+}
+
+function drawHero(){
+  const cx=pcx(), cy=pcy(); const bob=Math.sin(player.walkAnim)*2;
+  if(player.invuln>0 && Math.floor(game.t/3)%2===0 && player.rollTimer<=0){ /* blink: skip body */ }
+  else {
+    // shadow
+    ctx.fillStyle='rgba(0,0,0,0.3)'; ctx.beginPath(); ctx.ellipse(cx,cy+10,11,5,0,0,TAU); ctx.fill();
+    // body
+    const tilt=player.rollTimer>0?(game.t*0.6):0;
+    ctx.save(); ctx.translate(cx,cy+bob); ctx.rotate(tilt);
+    ctx.fillStyle='#3a6ea5'; ctx.fillRect(-9,-4,18,14); // tunic
+    ctx.fillStyle='#2a527a'; ctx.fillRect(-9,6,18,4);
+    ctx.fillStyle='#f0c79a'; ctx.beginPath(); ctx.arc(0,-8,7,0,TAU); ctx.fill(); // head
+    ctx.fillStyle='#5a8a3a'; ctx.fillRect(-7,-15,14,6); ctx.fillStyle='#7aaa4a'; ctx.fillRect(-7,-15,14,2); // cap
+    // eyes by dir
+    ctx.fillStyle='#1a1a2a';
+    if(player.dir==='down'){ ctx.fillRect(-4,-9,2,3); ctx.fillRect(2,-9,2,3); }
+    else if(player.dir==='up'){ /* back */ }
+    else if(player.dir==='left'){ ctx.fillRect(-5,-9,2,3); }
+    else { ctx.fillRect(3,-9,2,3); }
+    ctx.restore();
+  }
+  // sword swing
+  if(player.attackTimer>0 && player.attackTimer<=12){
+    const v=dirVec(player.attackDir); const p=1-(player.attackTimer/12);
+    const a0=Math.atan2(v.y,v.x)-0.9+p*1.8;
+    ctx.save(); ctx.translate(cx,cy);
+    const col=player.swordLv>=2?'#ff9a3c':'#fff3c0';
+    ctx.strokeStyle=col; ctx.lineWidth=4; ctx.globalAlpha=0.85;
+    ctx.beginPath(); ctx.arc(0,0,28,a0-0.5,a0+0.5); ctx.stroke();
+    ctx.globalAlpha=0.4; ctx.lineWidth=10; ctx.beginPath(); ctx.arc(0,0,26,a0-0.4,a0+0.4); ctx.stroke();
+    ctx.globalAlpha=1; ctx.restore();
+  }
+  if(player.spinTimer>0){
+    const p=1-player.spinTimer/26; ctx.save(); ctx.translate(cx,cy);
+    ctx.strokeStyle=player.swordLv>=2?'#ff9a3c':'#fff3c0'; ctx.lineWidth=5; ctx.globalAlpha=0.7;
+    ctx.beginPath(); ctx.arc(0,0,40+p*14,0,TAU); ctx.stroke();
+    ctx.globalAlpha=0.3; ctx.lineWidth=16; ctx.beginPath(); ctx.arc(0,0,38+p*14,0,TAU); ctx.stroke();
+    ctx.globalAlpha=1; ctx.restore();
+  }
+  // charge glow
+  if(player.charging && player.chargeHold>=CHARGE_FULL && Math.floor(game.t/4)%2===0){
+    ctx.fillStyle='rgba(255,217,138,0.5)'; ctx.beginPath(); ctx.arc(cx,cy,18,0,TAU); ctx.fill();
+  }
+}
+
+function drawEnemy(e){
+  const cx=e.x+e.w/2, cy=e.y+e.h/2;
+  ctx.fillStyle='rgba(0,0,0,0.28)'; ctx.beginPath(); ctx.ellipse(cx,cy+e.r-2,e.r*0.8,e.r*0.4,0,0,TAU); ctx.fill();
+  const flashing=e.flash>0 && Math.floor(e.flash/2)%2===0;
+  ctx.fillStyle=flashing?'#fff':e.col;
+  if(e.kind==='slime'){ const sq=1+Math.sin(e.t*0.12)*0.12; ctx.beginPath(); ctx.ellipse(cx,cy+2,e.r*sq,e.r/sq,0,0,TAU); ctx.fill();
+    ctx.fillStyle='#fff'; ctx.fillRect(cx-5,cy-2,3,4); ctx.fillRect(cx+2,cy-2,3,4); }
+  else if(e.kind==='bat'){ const f=Math.sin(e.t*0.5)*6; ctx.beginPath(); ctx.arc(cx,cy,e.r*0.7,0,TAU); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(cx,cy); ctx.lineTo(cx-e.r-f,cy-6); ctx.lineTo(cx-e.r,cy+4); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(cx,cy); ctx.lineTo(cx+e.r+f,cy-6); ctx.lineTo(cx+e.r,cy+4); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#e85a6b'; ctx.fillRect(cx-4,cy-2,2,2); ctx.fillRect(cx+2,cy-2,2,2); }
+  else if(e.kind==='goblin'){ const wind=e.windup>0; ctx.fillStyle=wind?(Math.floor(game.t/3)%2?'#ff6a4a':e.col):flashing?'#fff':e.col;
+    ctx.fillRect(cx-e.r*0.7,cy-e.r*0.6,e.r*1.4,e.r*1.3); ctx.beginPath(); ctx.arc(cx,cy-e.r*0.5,e.r*0.6,0,TAU); ctx.fill();
+    ctx.fillStyle='#1a1a1a'; ctx.fillRect(cx-4,cy-e.r*0.6,2,3); ctx.fillRect(cx+2,cy-e.r*0.6,2,3);
+    ctx.strokeStyle='#cfd6e0'; ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(cx+e.r*0.6,cy); ctx.lineTo(cx+e.r*0.6+(wind?-6:8),cy-(wind?12:6)); ctx.stroke(); }
+  else if(e.kind==='archer'){ ctx.fillRect(cx-e.r*0.6,cy-e.r*0.6,e.r*1.2,e.r*1.3); ctx.beginPath(); ctx.arc(cx,cy-e.r*0.6,e.r*0.55,0,TAU); ctx.fill();
+    ctx.fillStyle='#1a1a2a'; ctx.fillRect(cx-3,cy-e.r*0.6,2,3); ctx.fillRect(cx+2,cy-e.r*0.6,2,3);
+    ctx.strokeStyle='#8a6a3a'; ctx.lineWidth=2; ctx.beginPath(); ctx.arc(cx-e.r*0.7,cy,e.r*0.7,-1,1); ctx.stroke(); }
+  else if(e.kind==='golem'){ ctx.beginPath(); for(let i=0;i<6;i++){ const a=i/6*TAU+0.5; const px=cx+Math.cos(a)*e.r, py=cy+Math.sin(a)*e.r; i?ctx.lineTo(px,py):ctx.moveTo(px,py); } ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#3a5a7a'; ctx.fillRect(cx-e.r*0.5,cy-e.r*0.4,e.r,e.r*0.8);
+    ctx.fillStyle='#7fd4ff'; ctx.fillRect(cx-6,cy-4,4,4); ctx.fillRect(cx+2,cy-4,4,4); }
+  else if(e.kind==='wraith'){ ctx.globalAlpha=0.8; ctx.beginPath(); ctx.arc(cx,cy,e.r,0,TAU); ctx.fill();
+    ctx.globalAlpha=1; ctx.fillStyle='#e85a6b'; ctx.fillRect(cx-5,cy-3,3,4); ctx.fillRect(cx+2,cy-3,3,4); }
+  // hp pip
+  if(e.hp<e.maxHp){ const w=e.r*1.6; ctx.fillStyle='rgba(0,0,0,0.5)'; ctx.fillRect(cx-w/2,cy-e.r-8,w,3);
+    ctx.fillStyle='#c8f070'; ctx.fillRect(cx-w/2,cy-e.r-8,w*(e.hp/e.maxHp),3); }
+}
+
+function drawBoss(b){
+  const cx=b.x+b.w/2, cy=b.y+b.h/2;
+  ctx.fillStyle='rgba(0,0,0,0.4)'; ctx.beginPath(); ctx.ellipse(cx,cy+b.r-2,b.r,b.r*0.4,0,0,TAU); ctx.fill();
+  const flashing=b.flash>0 && Math.floor(b.flash/2)%2===0;
+  // rotating polygon mass
+  ctx.save(); ctx.translate(cx,cy); ctx.rotate(b.t*0.02*(b.phase));
+  ctx.fillStyle=flashing?'#fff':(b.phase===3?'#3a1020':'#1a0a14');
+  ctx.beginPath(); const sides=6+b.phase; for(let i=0;i<sides;i++){ const a=i/sides*TAU; const rr=b.r*(1+Math.sin(b.t*0.1+i)*0.08); const px=Math.cos(a)*rr, py=Math.sin(a)*rr; i?ctx.lineTo(px,py):ctx.moveTo(px,py); } ctx.closePath(); ctx.fill();
+  ctx.strokeStyle=b.phase===3?'#ff5a6b':'#e85a6b'; ctx.lineWidth=2; ctx.stroke();
+  ctx.restore();
+  // eyes
+  const eg=0.6+0.4*Math.sin(b.t*0.2);
+  ctx.fillStyle='rgba(255,40,60,'+eg+')';
+  ctx.beginPath(); ctx.arc(cx-10,cy-4,5,0,TAU); ctx.fill(); ctx.beginPath(); ctx.arc(cx+10,cy-4,5,0,TAU); ctx.fill();
+  ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(cx-10,cy-4,2,0,TAU); ctx.fill(); ctx.beginPath(); ctx.arc(cx+10,cy-4,2,0,TAU); ctx.fill();
+}
+
+function renderWorld(){
+  const P=game.pal;
+  // tiles
+  for(let y=0;y<MAP_H;y++) for(let x=0;x<MAP_W;x++) drawTile(game.grid[y][x],x,y,P);
+  // bonfires
+  for(const f of game.bonfires){ const fx=tcx(f.x), fy=tcy(f.y);
+    ctx.fillStyle='#2a2018'; ctx.fillRect(fx-7,fy+4,14,6);
+    ctx.fillStyle='#3a2a18'; for(let i=0;i<3;i++) ctx.fillRect(fx-8+i*7,fy+2,3,8);
+    if(f.lit){ const fl=Math.sin(f.glow)*3; ctx.fillStyle='#e8a13c'; ctx.beginPath(); ctx.moveTo(fx-6,fy+4); ctx.quadraticCurveTo(fx,fy-14-fl,fx+6,fy+4); ctx.closePath(); ctx.fill();
+      ctx.fillStyle='#ffd98a'; ctx.beginPath(); ctx.moveTo(fx-3,fy+4); ctx.quadraticCurveTo(fx,fy-8-fl,fx+3,fy+4); ctx.closePath(); ctx.fill(); }
+    else { ctx.fillStyle='#5a5050'; ctx.beginPath(); ctx.arc(fx,fy,3,0,TAU); ctx.fill(); } }
+  // chests
+  for(const c of game.chests){ const x=tcx(c.x)-10, y=tcy(c.y)-8;
+    ctx.fillStyle=c.opened?'#5a4a30':'#8a6a3a'; ctx.fillRect(x,y,20,16);
+    ctx.fillStyle=c.opened?'#3a2e1c':'#b8945a'; ctx.fillRect(x,y,20,6);
+    ctx.fillStyle='#e8c050'; ctx.fillRect(x+8,y+6,4,5);
+    if(!c.opened){ const g=0.4+0.4*Math.sin(game.t*0.1); ctx.fillStyle='rgba(255,217,138,'+g*0.3+')'; ctx.fillRect(x-2,y-2,24,20); } }
+  // npcs
+  for(const n of game.npcs){ const x=tcx(n.x), y=tcy(n.y);
+    ctx.fillStyle='rgba(0,0,0,0.25)'; ctx.beginPath(); ctx.ellipse(x,y+9,8,4,0,0,TAU); ctx.fill();
+    ctx.fillStyle='#9a6a4a'; ctx.fillRect(x-7,y-3,14,12); ctx.fillStyle='#f0c79a'; ctx.beginPath(); ctx.arc(x,y-7,6,0,TAU); ctx.fill();
+    ctx.fillStyle='#5a4030'; ctx.fillRect(x-6,y-13,12,4);
+    if(dist(pcx(),pcy(),x,y)<46){ ctx.fillStyle='#ffd98a'; ctx.font='12px sans-serif'; ctx.textAlign='center'; ctx.fillText('!',x,y-18); } }
+  // pickups
+  for(const p of game.pickups){ const yo=Math.sin(p.bob)*3;
+    if(p.type==='heart'){ drawHeartShape(p.x,p.y+yo,5,'#e85a6b'); }
+    else if(p.type==='gold'){ ctx.fillStyle='#f0c050'; ctx.beginPath(); ctx.arc(p.x,p.y+yo,5,0,TAU); ctx.fill(); ctx.fillStyle='#fff6c0'; ctx.fillRect(p.x-1,p.y+yo-2,2,4); }
+    else if(p.type==='key'){ ctx.fillStyle='#f0c050'; ctx.beginPath(); ctx.arc(p.x,p.y+yo-3,4,0,TAU); ctx.fill(); ctx.fillRect(p.x-1,p.y+yo,2,8); ctx.fillRect(p.x-1,p.y+yo+5,5,2); }
+    else if(p.type==='container'){ drawHeartShape(p.x,p.y+yo,8,'#e85a6b'); ctx.strokeStyle='#ffd98a'; ctx.lineWidth=1.5; ctx.beginPath(); ctx.arc(p.x,p.y+yo,12,0,TAU); ctx.stroke(); } }
+  // motes (exp)
+  for(const m of game.motes){ ctx.fillStyle='#c8f070'; ctx.beginPath(); ctx.arc(m.x,m.y,2.5,0,TAU); ctx.fill();
+    ctx.fillStyle='rgba(200,240,112,0.4)'; ctx.beginPath(); ctx.arc(m.x,m.y,5,0,TAU); ctx.fill(); }
+  // enemies
+  for(const e of game.enemies) drawEnemy(e);
+  if(game.boss) drawBoss(game.boss);
+  // projectiles
+  for(const p of game.projectiles){
+    if(p.arrow){ ctx.save(); ctx.translate(p.x,p.y); ctx.rotate(p.ang); ctx.fillStyle=p.col; ctx.fillRect(-6,-1.5,12,3); ctx.fillStyle='#fff'; ctx.fillRect(4,-2,3,4); ctx.restore(); }
+    else { ctx.fillStyle=p.col; ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,TAU); ctx.fill();
+      ctx.fillStyle='rgba(255,255,255,0.3)'; ctx.beginPath(); ctx.arc(p.x,p.y,p.r*0.5,0,TAU); ctx.fill(); }
+  }
+  // hero
+  if(game.state!=='title') drawHero();
+  // particles
+  for(const p of game.particles){ const a=p.life/p.max; ctx.globalAlpha=a; ctx.fillStyle=p.col;
+    if(p.tri){ ctx.save(); ctx.translate(p.x,p.y); ctx.rotate(p.rot); ctx.beginPath(); ctx.moveTo(0,-p.size); ctx.lineTo(p.size,p.size); ctx.lineTo(-p.size,p.size); ctx.closePath(); ctx.fill(); ctx.restore(); }
+    else ctx.fillRect(p.x-p.size/2,p.y-p.size/2,p.size,p.size); }
+  ctx.globalAlpha=1;
+}
+function drawHeartShape(x,y,s,col){ ctx.fillStyle=col; ctx.beginPath();
+  ctx.moveTo(x,y+s*0.8); ctx.bezierCurveTo(x-s*1.3,y-s*0.4,x-s*0.4,y-s*1.1,x,y-s*0.3);
+  ctx.bezierCurveTo(x+s*0.4,y-s*1.1,x+s*1.3,y-s*0.4,x,y+s*0.8); ctx.fill(); }
+
+function renderLight(){
+  const A=game.area; lctx.clearRect(0,0,W,H);
+  lctx.fillStyle='rgba(4,3,8,'+A.darkness+')'; lctx.fillRect(0,HUD_H,W,PLAY_H);
+  lctx.globalCompositeOperation='destination-out';
+  const oy=HUD_H;
+  // torch
+  punch(pcx(), pcy()+oy, torchRadius(), 1);
+  // bonfires
+  for(const f of game.bonfires) if(f.lit) punch(tcx(f.x), tcy(f.y)+oy, 78+Math.sin(f.glow)*6, 1);
+  // dim enemy hints
+  for(const e of game.enemies) punch(e.x+e.w/2, e.y+e.h/2+oy, e.r+10, 0.45);
+  if(game.boss) punch(game.boss.x+game.boss.w/2, game.boss.y+game.boss.h/2+oy, 40, 0.6);
+  // hazards glow faintly
+  // motes
+  for(const m of game.motes) punch(m.x,m.y+oy,8,0.5);
+  lctx.globalCompositeOperation='source-over';
+  ctx.drawImage(lc,0,0);
+  // warm additive glow around torch
+  ctx.save(); ctx.globalCompositeOperation='lighter';
+  const r=torchRadius()*0.9, g=ctx.createRadialGradient(pcx(),pcy()+oy,0,pcx(),pcy()+oy,r);
+  g.addColorStop(0,'rgba(232,161,60,0.16)'); g.addColorStop(0.5,'rgba(232,140,60,0.06)'); g.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=g; ctx.fillRect(0,oy,W,PLAY_H);
+  for(const f of game.bonfires) if(f.lit){ const bg=ctx.createRadialGradient(tcx(f.x),tcy(f.y)+oy,0,tcx(f.x),tcy(f.y)+oy,80);
+    bg.addColorStop(0,'rgba(232,161,60,0.22)'); bg.addColorStop(1,'rgba(0,0,0,0)'); ctx.fillStyle=bg; ctx.fillRect(0,oy,W,PLAY_H); }
+  ctx.restore();
+}
+function punch(x,y,r,a){
+  const g=lctx.createRadialGradient(x,y,0,x,y,r);
+  g.addColorStop(0,'rgba(0,0,0,'+a+')'); g.addColorStop(0.62,'rgba(0,0,0,'+a*0.82+')'); g.addColorStop(1,'rgba(0,0,0,0)');
+  lctx.fillStyle=g; lctx.beginPath(); lctx.arc(x,y,r,0,TAU); lctx.fill();
+}
+
+//------------------------------------------------- HUD & overlays
+function renderHUD(){
+  ctx.fillStyle='#0a0812'; ctx.fillRect(0,0,W,HUD_H);
+  ctx.fillStyle='#1a1428'; ctx.fillRect(0,HUD_H-3,W,3);
+  // hearts
+  const hearts=Math.ceil(player.maxHp/2);
+  for(let i=0;i<hearts;i++){ const hx=18+i*20, hy=18; const v=player.hp-i*2;
+    ctx.globalAlpha=1;
+    if(v>=2) drawHeartShape(hx,hy,7,'#e85a6b');
+    else if(v===1){ drawHeartShape(hx,hy,7,'#3a2028'); ctx.save(); ctx.beginPath(); ctx.rect(hx-9,hy-9,9,18); ctx.clip(); drawHeartShape(hx,hy,7,'#e85a6b'); ctx.restore(); }
+    else drawHeartShape(hx,hy,7,'#3a2028');
+  }
+  // level + exp bar
+  ctx.fillStyle='#ffd98a'; ctx.font='bold 13px sans-serif'; ctx.textAlign='left';
+  ctx.fillText('Lv '+player.level, 18, 44);
+  const bx=70, bw=120; ctx.fillStyle='#1a1830'; ctx.fillRect(bx,36,bw,8);
+  ctx.fillStyle='#c8f070'; ctx.fillRect(bx,36,bw*clamp(player.exp/player.expNext,0,1),8);
+  ctx.strokeStyle='#3a3850'; ctx.lineWidth=1; ctx.strokeRect(bx+0.5,36.5,bw,8);
+  ctx.fillStyle='#8a9a6a'; ctx.font='9px sans-serif'; ctx.fillText('光', bx+bw+6, 44);
+  // keys & gold
+  ctx.textAlign='right'; ctx.font='bold 13px sans-serif';
+  ctx.fillStyle='#f0c050'; ctx.fillText('🗝 '+player.keys+'   ◈ '+player.gold, W-16, 26);
+  // area name
+  ctx.textAlign='center'; ctx.fillStyle='#cfc8e0'; ctx.font='bold 15px sans-serif';
+  ctx.fillText(game.area?game.area.name:'', W/2, 24);
+  // sword
+  ctx.font='10px sans-serif'; ctx.fillStyle='#9a92b0'; ctx.textAlign='center';
+  const sw=player.swordLv>=2?'ほのおの剣':player.swordLv>=1?'はがねの剣':'木の剣';
+  ctx.fillText(sw+' ・ ATK '+playerAtk(), W/2, 42);
+  // boss hp
+  if(game.boss && game.bossActive){ const b=game.boss; const bw2=W*0.5, bx2=W/2-bw2/2, by=HUD_H+6;
+    ctx.fillStyle='rgba(10,4,12,0.85)'; ctx.fillRect(bx2-2,by-2,bw2+4,14);
+    ctx.fillStyle='#3a1020'; ctx.fillRect(bx2,by,bw2,10);
+    ctx.fillStyle='#e85a6b'; ctx.fillRect(bx2,by,bw2*clamp(b.hp/b.maxHp,0,1),10);
+    ctx.strokeStyle='#e85a6b'; ctx.lineWidth=1; ctx.strokeRect(bx2+0.5,by+0.5,bw2,10);
+    ctx.fillStyle='#ffd0d6'; ctx.font='bold 11px sans-serif'; ctx.textAlign='center'; ctx.fillText('魔王ノクス', W/2, by+9); }
+  ctx.textAlign='left';
+}
+function renderMessage(){
+  if(game.messageT<=0) return;
+  const a=clamp(game.messageT/30,0,1);
+  ctx.globalAlpha=a; ctx.fillStyle='rgba(10,8,18,0.85)';
+  ctx.font='bold 15px sans-serif'; ctx.textAlign='center';
+  const w=ctx.measureText(game.message).width+40;
+  ctx.fillRect(W/2-w/2, H-70, w, 30);
+  ctx.strokeStyle='#e8a13c'; ctx.lineWidth=1.5; ctx.strokeRect(W/2-w/2, H-70, w, 30);
+  ctx.fillStyle='#ffd98a'; ctx.fillText(game.message, W/2, H-50);
+  ctx.globalAlpha=1; ctx.textAlign='left';
+}
+function renderDialogue(){
+  const d=game.dialogue; if(!d) return;
+  const bh=110, by=H-bh-14;
+  ctx.fillStyle='rgba(8,6,16,0.94)'; ctx.fillRect(30,by,W-60,bh);
+  ctx.strokeStyle='#e8a13c'; ctx.lineWidth=2; ctx.strokeRect(30,by,W-60,bh);
+  ctx.fillStyle='#e8a13c'; ctx.font='bold 14px sans-serif'; ctx.textAlign='left';
+  ctx.fillText('▶ '+d.name, 48, by+26);
+  ctx.fillStyle='#f0ece0'; ctx.font='16px sans-serif';
+  wrapText(d.lines[d.idx]||'', 48, by+56, W-110, 24);
+  ctx.fillStyle='#8a82a0'; ctx.font='11px sans-serif'; ctx.textAlign='right';
+  ctx.fillText('Space / E ▸', W-48, by+bh-12); ctx.textAlign='left';
+}
+function wrapText(t,x,y,maxw,lh){
+  const chars=[...t]; let line='', yy=y;
+  for(const ch of chars){ if(ctx.measureText(line+ch).width>maxw){ ctx.fillText(line,x,yy); line=ch; yy+=lh; } else line+=ch; }
+  ctx.fillText(line,x,yy);
+}
+function renderVignette(){
+  const g=ctx.createRadialGradient(W/2,H/2,H*0.3,W/2,H/2,H*0.75);
+  g.addColorStop(0,'rgba(0,0,0,0)'); g.addColorStop(1,'rgba(0,0,0,0.5)');
+  ctx.fillStyle=g; ctx.fillRect(0,HUD_H,W,PLAY_H);
+}
+
+function renderTitle(){
+  ctx.fillStyle='#05040a'; ctx.fillRect(0,0,W,H);
+  // ambient embers
+  for(let i=0;i<40;i++){ const t=game.t*0.4+i*40; const x=(i*97%W); const y=(H-((t)%H)); const a=0.3+0.3*Math.sin(t*0.1);
+    ctx.fillStyle='rgba(232,161,60,'+a*0.5+')'; ctx.fillRect(x,y,2,2); }
+  // torch glow center
+  const g=ctx.createRadialGradient(W/2,H/2-20,0,W/2,H/2-20,260);
+  g.addColorStop(0,'rgba(232,161,60,0.22)'); g.addColorStop(1,'rgba(0,0,0,0)'); ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle='#ffd98a'; ctx.font='bold 46px serif';
+  ctx.fillText('ともしびの勇者', W/2, H/2-40);
+  ctx.fillStyle='#e85a6b'; ctx.font='bold 22px serif'; ctx.fillText('── EMBERBLADE ──', W/2, H/2-4);
+  ctx.fillStyle='#9a92b0'; ctx.font='13px sans-serif';
+  ctx.fillText('闇に呑まれた世界へ、最後の灯を持つ勇者が往く。', W/2, H/2+30);
+  ctx.fillText('斬るたび光が戻り、強くなるほど世界が見える。', W/2, H/2+50);
+  if(Math.floor(game.t/24)%2===0){ ctx.fillStyle='#ffd98a'; ctx.font='bold 18px sans-serif'; ctx.fillText('▶ Enter / Space で はじめる', W/2, H/2+96); }
+  ctx.fillStyle='#5a5070'; ctx.font='11px sans-serif';
+  ctx.fillText('移動 WASD/矢印 ・ 斬る J/Z(長押し溜め) ・ 回避 K/X ・ 調べる E ・ 音 M', W/2, H-30);
+  ctx.textAlign='left';
+}
+function renderGameOver(){
+  renderVignette();
+  ctx.fillStyle='rgba(10,2,6,0.7)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center'; ctx.fillStyle='#e85a6b'; ctx.font='bold 40px serif';
+  ctx.fillText('灯が消えた…', W/2, H/2-10);
+  ctx.fillStyle='#cfc8e0'; ctx.font='15px sans-serif';
+  ctx.fillText('だが勇者の物語はまだ終わらない。', W/2, H/2+24);
+  if(Math.floor(game.t/24)%2===0){ ctx.fillStyle='#ffd98a'; ctx.font='bold 16px sans-serif';
+    ctx.fillText('▶ Enter で篝火から蘇る', W/2, H/2+66); }
+  ctx.textAlign='left';
+}
+function renderVictory(){
+  ctx.fillStyle='#05040a'; ctx.fillRect(0,0,W,H);
+  for(let i=0;i<60;i++){ const t=game.t*0.5+i*30; const x=(i*131%W); const y=((t*1.2)%H);
+    ctx.fillStyle='rgba(255,217,138,'+(0.4+0.4*Math.sin(t*0.1))+')'; ctx.fillRect(x,y,2,2); }
+  const g=ctx.createRadialGradient(W/2,H/2,0,W/2,H/2,400); g.addColorStop(0,'rgba(255,217,138,0.3)'); g.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center'; ctx.fillStyle='#ffd98a'; ctx.font='bold 38px serif';
+  ctx.fillText('世界に光が満ちた', W/2, H/2-50);
+  ctx.fillStyle='#f0ece0'; ctx.font='15px sans-serif';
+  ['魔王ノクスは砕け、奪われた大灯が勇者の手に還った。','闇は晴れ、村々に篝火の温もりが戻っていく。','','ともしびの勇者の伝説は、こうして永く語り継がれる。']
+    .forEach((l,i)=>ctx.fillText(l,W/2,H/2-10+i*26));
+  ctx.fillStyle='#9a92b0'; ctx.font='13px sans-serif';
+  ctx.fillText('討伐レベル '+player.level+' ・ 集めた光 ◈'+player.gold, W/2, H/2+108);
+  if(Math.floor(game.t/24)%2===0){ ctx.fillStyle='#ffd98a'; ctx.font='bold 15px sans-serif';
+    ctx.fillText('▶ Enter でもう一度', W/2, H/2+140); }
+  ctx.textAlign='left';
+}
+function renderPause(){
+  ctx.fillStyle='rgba(5,4,10,0.7)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center'; ctx.fillStyle='#ffd98a'; ctx.font='bold 30px serif'; ctx.fillText('一休み', W/2, H/2-10);
+  ctx.fillStyle='#cfc8e0'; ctx.font='14px sans-serif'; ctx.fillText('Esc で再開 ・ M で音 '+(muted?'OFF':'ON'), W/2, H/2+24);
+  ctx.textAlign='left';
+}
+
+//============================================================= RENDER ROOT
+function render(){
+  ctx.clearRect(0,0,W,H);
+  if(game.state==='title'){ renderTitle(); return; }
+  if(game.state==='victory'){ renderVictory(); return; }
+  // shake
+  let ox=0,oy=0;
+  if(game.shakeMag>0){ ox=rand(-1,1)*game.shakeMag; oy=rand(-1,1)*game.shakeMag; game.shakeMag*=0.86; }
+  ctx.save(); ctx.translate(ox,oy);
+  ctx.save(); ctx.beginPath(); ctx.rect(0,HUD_H,W,PLAY_H); ctx.clip(); ctx.translate(0,HUD_H);
+  renderWorld();
+  ctx.restore();
+  renderLight();
+  renderVignette();
+  ctx.restore();
+  renderHUD();
+  renderMessage();
+  if(game.state==='dialogue') renderDialogue();
+  if(game.state==='gameover') renderGameOver();
+  if(game.state==='pause') renderPause();
+  // flash
+  if(game.flashT>0){ ctx.globalAlpha=clamp(game.flashT/10,0,1)*0.5; ctx.fillStyle=game.flashCol; ctx.fillRect(0,0,W,H); ctx.globalAlpha=1; }
+  // transition fade
+  if(game.transition){ const tr=game.transition; let a=tr.phase==='out'?tr.t/14:1-tr.t/14; ctx.globalAlpha=clamp(a,0,1); ctx.fillStyle='#000'; ctx.fillRect(0,0,W,H); ctx.globalAlpha=1; }
+}
+
+//============================================================= state input
+function handleMeta(){
+  if(game.state==='title'){ if(jp('Enter','Space')){ initAudio(); startNewGame(); } }
+  else if(game.state==='dialogue'){ if(jp(...K.ok)) advanceDialogue(); }
+  else if(game.state==='pause'){ if(jp(...K.pause)) game.state='play'; }
+  else if(game.state==='gameover'){ if(jp('Enter','Space')) revive(); }
+  else if(game.state==='victory'){ if(jp('Enter','Space')) startNewGame(); }
+}
+function startNewGame(){
+  Object.assign(player,{ hp:6,maxHp:6,atk:5,level:1,exp:0,expNext:24,keys:0,swordLv:0,gold:0,
+    invuln:0,attackTimer:0,spinTimer:0,charging:false,chargeHold:0,rollTimer:0,rollCd:0,dir:'down' });
+  game.opened=new Set(); game.lit=new Set(); game.takenH=new Set(); game.openDoors=new Set();
+  game.bossIntroShown=false; game.respawn={areaIdx:0,gx:5,gy:7};
+  buildArea(0,'p'); game.state='play';
+}
+function revive(){
+  player.hp=player.maxHp; player.invuln=80;
+  const r=game.respawn; buildArea(r.areaIdx, null);
+  // place at bonfire
+  player.x=tcx(r.gx)-player.w/2; player.y=tcy(r.gy)-player.h/2;
+  game.state='play'; if(!bgmTimer) startBGM(r.areaIdx);
+}
+
+//============================================================= main loop
+let acc=0, last=performance.now();
+function loop(now){
+  const dt=Math.min(now-last,50); last=now; acc+=dt;
+  handleMeta();
+  // slowmo
+  let stepEvery=game.slowmo>0?3:1; if(game.slowmo>0) game.slowmo--;
+  while(acc>=16.67){ acc-=16.67; if((Math.floor(game.t)%stepEvery)===0||stepEvery===1) update(); else game.t++; }
+  render();
+  // clear edge-press
+  for(const k in pressed) pressed[k]=false;
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
